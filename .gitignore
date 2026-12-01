@@ -1,0 +1,11 @@
+# Radar state (generated locally — never commit)
+catalog.json
+changes.jsonl
+reports/
+state/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
