@@ -3,7 +3,7 @@ name: free-model-radar
 description: Radar harian model gratis versi Jo — memindai katalog publik OpenRouter :free + OpenCode Zen, menilai gratis dengan gerbang fail-closed, mencatat perubahan (baru gratis / tidak lagi gratis / delisted / kedaluwarsa), dan menulis laporan harian. Tanpa key, tanpa prompt, trio tidak disentuh. Router auto-switch localhost opsional (bin/router.py) untuk tugas ringan saja.
 ---
 
-# FREE-MODEL-RADAR (radar harian model gratis versi Jo, v1.0.0 + router v2.0.0, 1 Des 2026)
+# FREE-MODEL-RADAR (radar harian model gratis versi Jo, v1.0.0 + router v2.1.0, 1 Des 2026)
 
 Ditulis dari NOL berdasarkan desain yang dipetakan audit FreeToken-Bots
 (`~/workspace/x-research/freetoken-bots-audit-20261201.md`) — BUKAN salinan
@@ -47,12 +47,13 @@ DIBANGUN 1 Des 2026 sebagai komponen OPSIONAL — lihat § Router di bawah.
 5. **Model Zen DILABELI client-only** — hanya di dalam klien OpenCode
    (aturan resmi). Radar ini tidak punya router, jadi label itu murni
    informasi; tidak ada jalur yang memanggil Zen dari luar OpenCode.
-6. **Router auto-switch (OPSIONAL, v2.0.0, 1 Des 2026)** — lihat § Router
+6. **Router auto-switch (OPSIONAL, v2.1.0, 1 Des 2026)** — lihat § Router
    di bawah. Ringkasnya: endpoint OpenAI-compatible di `127.0.0.1:8788`,
    `assert_free` sebelum tiap hop, failover antar model gratis, TIDAK ADA
    fallback berbayar, key HANYA lewat surrogate konektor custom.openrouter
-   (tidak pernah ditulis/dicetak). Hanya untuk tugas pendamping/RINGAN —
-   BUKAN pengganti trio.
+   (tidak pernah ditulis/dicetak), PID file + `bin/stop-router.py` untuk
+   mematikan dengan aman, `bin/probe-router.py` untuk probe kanonis.
+   Hanya untuk tugas pendamping/RINGAN — BUKAN pengganti trio.
 
 ## Yang TIDAK dilakukan skill ini
 
@@ -69,15 +70,56 @@ DIBANGUN 1 Des 2026 sebagai komponen OPSIONAL — lihat § Router di bawah.
 - TIDAK mengedit config agent lain, TIDAK menulis crontab (jadwal memakai
   cron Jo).
 
-## Router (auto-switch, opsional — v2.0.0, 1 Des 2026)
+## Router (auto-switch, opsional — v2.1.0, 1 Des 2026)
 
 `bin/router.py` (stdlib + import `dynamic_credentials` konektor
 custom.openrouter — pola yang sama dipakai helper `openrouter_chat.py`).
 
+### Nyalakan + matikan yang aman (v2.1.0)
+
 ```bash
-python3 ~/workspace/custom-skills/free-model-radar/bin/router.py
-# jalan di http://127.0.0.1:8788/v1 — berhenti dengan Ctrl-C
+# Nyalakan (background, tangkap PID proses python LANGSUNG dari $!):
+python3 ~/workspace/custom-skills/free-model-radar/bin/router.py --no-refresh &
+# -> router menulis PID-nya sendiri ke <state-dir>/router.pid (0600)
+
+# Matikan — SELALU lewat skrip ini, JANGAN pgrep/pkill:
+python3 ~/workspace/custom-skills/free-model-radar/bin/stop-router.py
+# -> baca PID file, verifikasi /proc/<pid>/cmdline memang router.py,
+#    SIGTERM ke PID itu saja, tunggu maks 10 dtk (lalu SIGKILL),
+#    verifikasi port 8788 mati, hapus PID file.
 ```
+
+- **Jebakan PID wrapper (terverifikasi live 1 Des 2026):** `pgrep -af
+  "router.py"` HANYA mengembalikan shell wrapper yang menjalankan router
+  (baris `/bin/bash --norc ... router.py ...`), BUKAN proses python
+  router. Kill/pkill berbasis pola `router.py` bisa membunuh shell yang
+  salah dan membiarkan server tetap jalan di port 8788. Satu-satunya
+  identitas router yang benar: PID di PID file + `/proc/<pid>/cmdline`
+  yang mengandung `router.py`. Router v2.1.0 menolak start kedua bila
+  PID file berisi router yang masih hidup, dan menangani SIGTERM +
+  SIGINT dengan graceful shutdown (bukan hanya KeyboardInterrupt).
+- **Server tidak jalan terus-menerus:** jalankan saat dibutuhkan; VM
+  replacement mematikannya — nyalakan lagi dengan perintah di atas.
+
+### Probe kanonis (v2.1.0)
+
+```bash
+python3 ~/workspace/custom-skills/free-model-radar/bin/probe-router.py
+# default: pinned non-reasoning liquid/lfm-3-1.7b:free, max_tokens 512
+python3 ~/workspace/custom-skills/free-model-radar/bin/probe-router.py --model auto --max-tokens 512
+```
+
+- **Aturan probe:** pin model non-reasoning ATAU budget >= 512 token
+  untuk model reasoning/`auto`. Probe lama tanpa `max_tokens` ke `auto`
+  jatuh ke model reasoning 550B dan berhasil HANYA kebetulan — model
+  reasoning bisa menghabiskan budget completion default untuk reasoning
+  lalu mengembalikan jawaban kosong/terpotong (pelajaran yang sama sudah
+  ada di AGENTS.md soal reasoning model + max-tokens). `probe-router.py`
+  MENOLAK `--model auto` dengan max_tokens < 512. `max_tokens` TIDAK
+  di-strip router, jadi budget ini sampai ke upstream apa adanya.
+- **Verifikasi probe:** HTTP 200, header `x-jo-model` sesuai, isi
+  jawaban tidak kosong, `usage.cost == 0`; gagal satu saja = exit
+  non-zero + pesan jelas.
 
 - **Endpoint:** `GET /health`, `GET /v1/models` (auto + model gratis),
   `POST /v1/chat/completions` (OpenAI-compatible), `GET /router/status`.
@@ -113,8 +155,9 @@ python3 ~/workspace/custom-skills/free-model-radar/bin/router.py
   (404/500/402/429 failover, 400 berbayar/Zen/streaming, 413 body,
   503 katalog basi, auth key lokal). Laporan:
   `~/workspace/x-research/free-model-router-build-20261201.md`.
-- **Server tidak jalan terus-menerus:** jalankan saat dibutuhkan; VM
-  replacement mematikannya — nyalakan lagi dengan perintah di atas.
+  v2.1.0 (PID file + stop-router.py + probe-router.py, saran Pai #4 dari
+  audit ulang skill pasca-adopsi free-model-radar) diverifikasi V1–V5
+  terpisah — lihat laporan implementasi di chat "Repo Engagement".
 
 ## Jadwal
 

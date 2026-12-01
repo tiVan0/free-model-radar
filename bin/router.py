@@ -42,7 +42,14 @@ BATASAN (dibaca sebelum memakai):
 
 Penggunaan:
   python3 router.py [--state-dir DIR] [--port 8788] [--no-refresh]
+                    [--pid-file FILE]  # default <state-dir>/router.pid
                     [--override-upstream-url URL]  # TEST ONLY, loopback saja
+  Berhenti yang AMAN: python3 bin/stop-router.py  (memakai PID file).
+  JANGAN mematikan router dengan `pgrep -f router.py` / `pkill -f router.py`:
+  pola itu cocok dengan SHELL WRAPPER yang menjalankan router (baris
+  `/bin/bash --norc ... router.py ...`), bukan proses python router —
+  kill berbasis pola bisa membunuh shell yang salah dan membiarkan server
+  tetap jalan di port 8788 (terverifikasi live 1 Des 2026).
   Env: JO_ROUTER_KEY (bila di-set, klien wajib kirim
   `Authorization: Bearer <key>` yang dicocokkan hmac.compare_digest).
 
@@ -56,6 +63,7 @@ import http.client
 import json
 import os
 import re
+import signal
 import socket
 import sys
 import tempfile
@@ -79,7 +87,7 @@ try:
 except Exception:  # pragma: no cover
     LOCAL_TZ = timezone(timedelta(hours=7))
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 HOST = "127.0.0.1"  # hard-coded loopback — listen non-loopback TIDAK MUNGKIN
 DEFAULT_PORT = 8788
 UPSTREAM_BASE = "https://openrouter.ai/api/v1"
@@ -149,6 +157,9 @@ class RouterState:
                     loaded = json.load(fh)
                 if isinstance(loaded, dict):
                     self.data.update(loaded)
+                    # Stempel versi kode yang berjalan — jangan biarkan
+                    # state lama (mis. 2.0.0) mengaku sebagai versi kini.
+                    self.data["version"] = VERSION
             except Exception:
                 pass  # state rusak -> mulai dari nol (fail-safe, bukan crash)
 
@@ -511,7 +522,7 @@ def dispatch(body, state, state_dir, chat_url, use_surrogate, prefer=()):
 
 # ---------------------------------------------------------------- server
 class RouterHandler(BaseHTTPRequestHandler):
-    server_version = "JoRouter/2.0.0"
+    server_version = "JoRouter/2.1.0"
     protocol_version = "HTTP/1.1"
 
     # -- util ---------------------------------------------------------
@@ -689,6 +700,64 @@ def _refresh_loop(state_dir, stop_event, override_openrouter=None,
             sys.stderr.flush()
 
 
+# ---------------------------------------------------------------- PID file
+def _pid_is_router(pid):
+    """True bila /proc/<pid>/cmdline mengandung 'router.py'.
+
+    Inilah satu-satunya cara membedakan proses python router dari shell
+    wrapper-nya: `pgrep -f router.py` cocok dengan KEDUANYA (wrapper
+    `/bin/bash --norc ... router.py ...` mengandung string yang sama),
+    jadi pola pgrep/pkill TIDAK BOLEH dipakai untuk mematikan router.
+    """
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as fh:
+            cmdline = fh.read().decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return False
+    return "router.py" in cmdline
+
+
+def _read_pid_file(path):
+    """Baca PID dari file. Kembalikan int, atau None bila hilang/rusak."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return int(fh.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _write_pid_file(path):
+    """Tulis PID proses ini (0600). Kembalikan True bila berhasil."""
+    try:
+        directory = os.path.dirname(path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=directory or ".", prefix=".pid-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write("%d\n" % os.getpid())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        return True
+    except OSError as exc:
+        sys.stderr.write("[%s] GAGAL menulis PID file %s: %s\n"
+                         % (_now().isoformat(), path, exc))
+        return False
+
+
+def _remove_pid_file(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Router auto-switch Jo (localhost, hanya model gratis).")
@@ -698,6 +767,10 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--no-refresh", action="store_true",
                         help="jangan refresh katalog berkala (untuk pengujian)")
+    parser.add_argument("--pid-file", default=None,
+                        help="file PID (default <state-dir>/router.pid); "
+                             "dipakai bin/stop-router.py untuk mematikan "
+                             "server dengan aman")
     parser.add_argument("--override-upstream-url", default=None,
                         help="TEST ONLY: ganti upstream. HANYA diizinkan ke "
                              "loopback (mock lokal); host lain DITOLAK.")
@@ -713,6 +786,21 @@ def main(argv=None):
 
     state_dir = args.state_dir
     os.makedirs(state_dir, exist_ok=True)
+    pid_file = args.pid_file or os.path.join(state_dir, "router.pid")
+    existing = _read_pid_file(pid_file)
+    if existing is not None and _pid_is_router(existing):
+        sys.stderr.write("[%s] router SUDAH jalan (PID %d, PID file %s) — "
+                         "tolak start kedua. Matikan dulu dengan "
+                         "bin/stop-router.py.\n"
+                         % (_now().isoformat(), existing, pid_file))
+        return 1
+    if existing is not None:
+        # PID file basi (proses mati / bukan router) — buang, jangan timpa
+        # diam-diam tanpa jejak.
+        sys.stderr.write("[%s] PID file basi (PID %d tidak lagi router) — "
+                         "dihapus, start dilanjutkan.\n"
+                         % (_now().isoformat(), existing))
+        _remove_pid_file(pid_file)
     state = RouterState(os.path.join(state_dir, "router-state.json"))
 
     chat_url = UPSTREAM_CHAT_URL
@@ -756,6 +844,20 @@ def main(argv=None):
                                            args.override_zen_url),
                                      daemon=True)
         refresher.start()
+    # SIGTERM + SIGINT -> graceful shutdown. server.shutdown() HARUS
+    # dipanggil dari thread lain (ia menunggu serve_forever selesai),
+    # jadi handler hanya menandai stop + memicu shutdown di thread baru.
+    def _graceful(signum, _frame):
+        sys.stderr.write("[%s] sinyal %d diterima — shutdown graceful...\n"
+                         % (_now().isoformat(), signum))
+        sys.stderr.flush()
+        stop_event.set()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+    signal.signal(signal.SIGTERM, _graceful)
+    signal.signal(signal.SIGINT, _graceful)
+    if not _write_pid_file(pid_file):
+        sys.stderr.write("[%s] lanjut tanpa PID file — matikan dengan "
+                         "Ctrl-C di foreground.\n" % _now().isoformat())
     sys.stderr.write("[%s] jo-router %s jalan di http://%s:%d/v1 "
                      "(upstream: %s, auth router lokal: %s)\n"
                      % (_now().isoformat(), VERSION, HOST, args.port,
@@ -769,6 +871,7 @@ def main(argv=None):
     finally:
         stop_event.set()
         server.shutdown()
+        _remove_pid_file(pid_file)
     return 0
 
 

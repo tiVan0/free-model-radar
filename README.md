@@ -75,17 +75,42 @@ The intended reporting rule: only notify on changes (new free model, model
 no longer free/delisted, expiring within 7 days, or a failed scan). Stay
 silent when nothing changes.
 
-## Optional router: auto-switch between free models (`bin/router.py`)
+## Optional router: auto-switch between free models (`bin/router.py`, v2.1.0)
 
 An OpenAI-compatible endpoint on `127.0.0.1:8788` for light companion
 tasks only (write, summarize, translate, small tools) — **not** a
 replacement for a calibrated model setup.
 
 ```bash
-python3 bin/router.py
+python3 bin/router.py --no-refresh &
+# stop safely with:
+python3 bin/stop-router.py
 # POST http://127.0.0.1:8788/v1/chat/completions with "model": "auto"
 # (or a named ":free" model, pinned with fallback)
 ```
+
+- **Start / stop safely (v2.1.0):** the router writes its own PID to
+  `<state-dir>/router.pid` on start and removes it on clean shutdown
+  (SIGTERM and SIGINT are handled gracefully, not just Ctrl-C). Stop
+  ONLY with `bin/stop-router.py`: it reads the PID file, verifies
+  `/proc/<pid>/cmdline` really is `router.py`, sends SIGTERM to that PID
+  only, waits up to 10 s (then SIGKILL), verifies port 8788 is dead, and
+  removes the PID file. A second start is refused while a router from
+  the PID file is still alive. **Never kill the router with
+  `pgrep -f router.py` / `pkill -f router.py`:** that pattern matches
+  the SHELL WRAPPER running the router (`/bin/bash --norc ...
+  router.py ...`), not the Python router process — a pattern kill can
+  kill the wrong shell and leave the server running on port 8788
+  (verified live 1 Dec 2026).
+- **Canonical probe (v2.1.0):** `python3 bin/probe-router.py` — default
+  pinned non-reasoning `liquid/lfm-3-1.7b:free` with `max_tokens` 512.
+  Pin a non-reasoning model OR give reasoning/`auto` a budget of at
+  least 512 tokens; a probe without `max_tokens` to `auto` can land on a
+  550B reasoning model and succeed only by luck, because a reasoning
+  model can spend the default completion budget on reasoning and return
+  an empty/truncated answer. `probe-router.py` refuses `--model auto`
+  with max_tokens below 512. It checks HTTP 200, the `x-jo-model`
+  header, a non-empty answer, and `usage.cost == 0`.
 
 - **Fail-closed gate, every hop:** candidates come only from the radar's
   fresh free catalog (membership + freshness < 24 h re-checked per hop).
@@ -116,7 +141,10 @@ python3 bin/router.py
   `liquid/lfm-3-1.7b:free`) both returned 200 with `cost: 0`; key usage
   stayed at $0 afterwards; 31 mock tests pass (404/500/402/429 failover,
   400 for paid/Zen/streaming, 413 for oversize body, 503 for stale
-  catalog, local router-key auth).
+  catalog, local router-key auth). v2.1.0 (PID file + `stop-router.py` +
+  `probe-router.py`) was verified separately: start with PID file,
+  canonical probes (pinned + `auto` at 512 tokens, both 200 + cost 0),
+  stop via `stop-router.py` leaving no router behind, radar intact.
 
 ## What this does NOT do (honest scope)
 
