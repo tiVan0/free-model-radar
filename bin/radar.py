@@ -8,6 +8,9 @@ repo itu (repo tanpa file LICENSE, jadi tidak ada satu baris pun yang disalin).
 Yang dilakukan script ini, hanya ini:
   - GET katalog PUBLIK OpenRouter + OpenCode Zen (tanpa key — tidak ada key
     yang dibaca, disimpan, atau dikirim ke mana pun).
+  - Cek daftar model CoArena lewat helper konektor (`--list-models`,
+    baca saja, tanpa prompt) untuk model di manual-watch.json — key hanya
+    lewat surrogate konektor, tidak pernah ditulis ke file/log.
   - Menilai gratis dengan gerbang FAIL-CLOSED (lihat is_free_* di bawah).
   - Diff vs scan sebelumnya, tulis laporan harian Markdown + state JSON.
   - TIDAK mengirim prompt apa pun, TIDAK memanggil model apa pun, TIDAK ada
@@ -48,7 +51,7 @@ try:
 except Exception:  # pragma: no cover - fallback bila tzdata tidak ada
     LOCAL_TZ = timezone(timedelta(hours=7))
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 # Host yang BOLEH dihubungi. Ditegakkan di fetch_json() sebelum request apa
 # pun dibuat — host di luar daftar ini DITOLAK (pelajaran F2 audit: allowlist
@@ -57,6 +60,10 @@ ALLOWED_HOSTS = {"openrouter.ai", "opencode.ai"}
 
 OPENROUTER_CATALOG_URL = "https://openrouter.ai/api/v1/models"
 ZEN_CATALOG_URL = "https://opencode.ai/zen/v1/models"
+
+MANUAL_WATCH_FILENAME = "manual-watch.json"
+COARENA_HELPER = os.path.expanduser(
+    "~/workspace/custom-connectors/custom.coarena/bin/coarena_chat.py")
 
 BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -361,8 +368,9 @@ def render_report(now, providers, events, expiring, free_by_provider, baseline):
     lines.append("")
     lines.append(
         "Pemindai harian versi Jo (skill `free-model-radar`). Hanya membaca "
-        "katalog publik OpenRouter + OpenCode Zen — tanpa key, tanpa prompt, "
-        "tanpa router, tanpa fallback berbayar. Trio tidak disentuh."
+        "katalog publik OpenRouter + OpenCode Zen, plus cek daftar CoArena "
+        "lewat konektor (tanpa prompt) — tanpa router, tanpa fallback "
+        "berbayar. Trio tidak disentuh."
     )
     lines.append("")
     if baseline:
@@ -375,7 +383,7 @@ def render_report(now, providers, events, expiring, free_by_provider, baseline):
     lines.append("")
     lines.append("| Provider | Status | Model gratis | Diperiksa |")
     lines.append("|---|---|---|---|")
-    for name in ("openrouter", "opencode"):
+    for name in ("openrouter", "opencode", "coarena"):
         p = providers[name]
         status = "OK" if p["ok"] else "GAGAL — %s" % (p.get("error") or "?")
         if p["ok"] and p.get("stale"):
@@ -423,7 +431,8 @@ def render_report(now, providers, events, expiring, free_by_provider, baseline):
     lines.append("## Daftar gratis saat ini")
     lines.append("")
     for name, label in (("openrouter", "OpenRouter `:free` (bisa via API)"),
-                        ("opencode", "OpenCode Zen (HANYA di dalam klien OpenCode)")):
+                        ("opencode", "OpenCode Zen (HANYA di dalam klien OpenCode)"),
+                        ("coarena", "CoArena (dipantau manual — via konektor, tanpa prompt harian)")):
         models = free_by_provider[name]
         lines.append("### %s — %d model" % (label, len(models)))
         lines.append("")
@@ -433,7 +442,9 @@ def render_report(now, providers, events, expiring, free_by_provider, baseline):
             for m in sorted(models, key=lambda x: x["key"]):
                 ctx = m.get("context_length")
                 ctx_s = ("ctx %s" % _fmt_num(ctx)) if isinstance(ctx, (int, float)) else "ctx ?"
-                tools_s = "tools" if m.get("tools") else "tanpa tools"
+                tools_v = m.get("tools")
+                tools_s = ("tools" if tools_v is True
+                           else "tanpa tools" if tools_v is False else "tools ?")
                 exp_s = ("exp %s" % m["expires"]) if m.get("expires") else ""
                 lines.append(
                     "- `%s` — %s (%s, %s%s)"
@@ -444,7 +455,9 @@ def render_report(now, providers, events, expiring, free_by_provider, baseline):
     lines.append(
         "Catatan: model Zen gratis dapat menyimpan/memakai data (retensi tidak "
         "jelas) — pakai hanya untuk data non-sensitif. Data sensitif tetap "
-        "hanya ke Groq."
+        "hanya ke Groq. Model CoArena dipantau dari daftar konektor + syarat "
+        "gratis tercatat; perubahan harga tanpa delisting tidak terdeteksi "
+        "radar."
     )
     lines.append("")
     return "\n".join(lines)
@@ -512,6 +525,74 @@ def scan_provider(name, url, normalize, is_free, timeout, state_dir):
     }
 
 
+def load_manual_watch(state_dir):
+    """Muat daftar model yang dipantau manual (manual-watch.json).
+
+    File tidak ada -> []. Entri rusak dilewati (bukan crash) — model yang
+    tidak bisa dibaca tidak ikut diff, tapi juga tidak ditandai delisted.
+    """
+    path = os.path.join(state_dir, MANUAL_WATCH_FILENAME)
+    if not os.path.exists(path):
+        return []
+    try:
+        data = _load_json(path)
+    except Exception:
+        return []
+    models = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(models, list):
+        return []
+    out = []
+    for m in models:
+        if isinstance(m, dict) and m.get("id") and m.get("provider") == "coarena":
+            item = dict(m)
+            item.setdefault("key", "coarena/" + m["id"])
+            out.append(item)
+    return out
+
+
+def scan_coarena(watch, timeout=60):
+    """Cek daftar model CoArena lewat helper konektor (baca saja).
+
+    Helper `coarena_chat.py --list-models` memakai surrogate key konektor
+    (pola yang sama seperti router) — tidak ada key yang ditulis ke
+    file/log. TIDAK mengirim prompt apa pun (cek daftar saja, bukan chat),
+    jadi tidak memakai jatah $5/hari.
+
+    Gerbang gratis CoArena: model ada di daftar + syarat gratisnya tercatat
+    di manual-watch.json (pengumuman + probe live awal). Daftar ini tidak
+    memuat harga, jadi perubahan harga tanpa delisting TIDAK terdeteksi
+    di sini — dicatat jujur di SKILL.md. Gagal cek -> ok=False; daftar
+    lama dipertahankan, TIDAK ADA event delisted dari kegagalan ini.
+    """
+    now = datetime.now(LOCAL_TZ)
+    try:
+        proc = subprocess.run(
+            [sys.executable, COARENA_HELPER, "--list-models"],
+            capture_output=True, timeout=timeout, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"name": "coarena", "ok": False,
+                "error": "%s: %s" % (type(exc).__name__, exc),
+                "checked_at": None, "models": [], "total_in_catalog": None}
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", "replace").strip() or "helper gagal"
+        return {"name": "coarena", "ok": False, "error": err,
+                "checked_at": None, "models": [], "total_in_catalog": None}
+    listed = {line.strip() for line in
+              proc.stdout.decode("utf-8", "replace").splitlines()
+              if line.strip()}
+    free = []
+    for m in watch:
+        item = dict(m)
+        item["free"] = True
+        item["in_catalog"] = m["id"] in listed
+        if item["in_catalog"]:
+            free.append(item)
+    return {"name": "coarena", "ok": True, "error": None,
+            "checked_at": now.isoformat(), "models": free,
+            "total_in_catalog": len(listed), "catalog_ids": sorted(listed)}
+
+
 def run(state_dir, timeout=30, override_openrouter=None, override_zen=None):
     now = datetime.now(LOCAL_TZ)
     today = now.date()
@@ -573,10 +654,41 @@ def run(state_dir, timeout=30, override_openrouter=None, override_zen=None):
         block["_catalog_ids"] = catalog_ids
         providers[name]["_block"] = block
 
+    # Provider ketiga: CoArena (dipantau manual — watchlist + cek daftar).
+    watch = load_manual_watch(state_dir)
+    co_block = scan_coarena(watch)
+    if co_block["ok"]:
+        co_block["stale"] = False
+        providers["coarena"] = {
+            "ok": True, "error": None,
+            "checked_at": co_block["checked_at"], "stale": False,
+        }
+        free_by_provider["coarena"] = co_block["models"]
+        co_catalog_ids = co_block["catalog_ids"]
+    else:
+        # GAGAL: pertahankan daftar lama, jangan majukan checked_at.
+        old = prev_providers.get("coarena") or {}
+        old_checked = old.get("checked_at")
+        stale = True
+        if old_checked:
+            try:
+                prev_dt = datetime.fromisoformat(old_checked)
+                stale = (now - prev_dt).total_seconds() / 3600.0 > STALE_HOURS
+            except ValueError:
+                stale = True
+        providers["coarena"] = {
+            "ok": False, "error": co_block["error"],
+            "checked_at": old_checked, "stale": stale,
+        }
+        free_by_provider["coarena"] = (old.get("models") or [])
+        co_catalog_ids = None
+    co_block["_catalog_ids"] = co_catalog_ids
+    providers["coarena"]["_block"] = co_block
+
     # Diff: butuh peta lama (gratis + seluruh id katalog lama untuk delisted).
     events = []
     if not baseline:
-        for name in ("openrouter", "opencode"):
+        for name in ("openrouter", "opencode", "coarena"):
             old_block = prev_providers.get(name) or {}
             old_free = {m["key"]: m for m in (old_block.get("models") or [])}
             for m in old_free.values():
@@ -596,7 +708,8 @@ def run(state_dir, timeout=30, override_openrouter=None, override_zen=None):
                 # Daftar lama dipertahankan apa adanya (bukan delisted).
                 pass
 
-    free_all = free_by_provider["openrouter"] + free_by_provider["opencode"]
+    free_all = (free_by_provider["openrouter"] + free_by_provider["opencode"]
+                + free_by_provider["coarena"])
     expiring = expiring_soon(free_all, today)
 
     # Tulis state baru (atomik). Provider gagal: blok lamanya dipertahankan.
@@ -605,7 +718,7 @@ def run(state_dir, timeout=30, override_openrouter=None, override_zen=None):
         "generated_at": now.isoformat(),
         "providers": {},
     }
-    for name in ("openrouter", "opencode"):
+    for name in ("openrouter", "opencode", "coarena"):
         block = providers[name]["_block"]
         if block["ok"]:
             new_catalog["providers"][name] = {
@@ -649,6 +762,7 @@ def run(state_dir, timeout=30, override_openrouter=None, override_zen=None):
         "free_counts": {
             "openrouter": len(free_by_provider["openrouter"]),
             "opencode": len(free_by_provider["opencode"]),
+            "coarena": len(free_by_provider["coarena"]),
             "total": len(free_all),
         },
         "events": events,
