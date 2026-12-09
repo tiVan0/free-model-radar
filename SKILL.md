@@ -3,7 +3,7 @@ name: free-model-radar
 description: Radar harian model gratis versi Jo — memindai katalog publik OpenRouter :free + OpenCode Zen, menilai gratis dengan gerbang fail-closed, mencatat perubahan (baru gratis / tidak lagi gratis / delisted / kedaluwarsa), dan menulis laporan harian. Tanpa key, tanpa prompt, trio tidak disentuh. Router auto-switch localhost opsional (bin/router.py) untuk tugas ringan saja.
 ---
 
-# FREE-MODEL-RADAR (radar harian model gratis versi Jo, v1.0.0 + router v2.1.0, 1 Des 2026)
+# FREE-MODEL-RADAR (radar harian model gratis versi Jo, radar v1.1.0 + router v2.1.0, 2 Des 2026)
 
 Ditulis dari NOL berdasarkan desain yang dipetakan audit FreeToken-Bots
 (`~/workspace/x-research/freetoken-bots-audit-20261201.md`) — BUKAN salinan
@@ -54,6 +54,17 @@ DIBANGUN 1 Des 2026 sebagai komponen OPSIONAL — lihat § Router di bawah.
    (tidak pernah ditulis/dicetak), PID file + `bin/stop-router.py` untuk
    mematikan dengan aman, `bin/probe-router.py` untuk probe kanonis.
    Hanya untuk tugas pendamping/RINGAN — BUKAN pengganti trio.
+7. **Model yang dipantau manual** (`manual-watch.json` di state dir, radar
+   v1.1.0, 2 Des 2026): model gratis dari provider yang katalognya hanya
+   bisa dibaca lewat konektor — saat ini CoArena, Ergo 1.0 (`ergo-1-0`,
+   1M input / 131k output, $0 s.d. $1/hari). Cek harian hanya memastikan
+   model MASIH TERDAFTAR di daftar konektor (`coarena_chat.py
+   --list-models`, tanpa prompt, key hanya lewat surrogate — tidak memakai
+   jatah $5/hari). Syarat gratis tercatat di watchlist + dibuktikan probe
+   live awal (Ergo: jawab benar 4,7 dtk, 2 Des 2026 23:28 WIB; probe
+   pertama 503 upstream_capacity). Daftar konektor tidak memuat harga —
+   perubahan harga tanpa delisting TIDAK terdeteksi radar. Gagal cek =
+   daftar lama dipertahankan, tidak ada event delisted dari kegagalan.
 
 ## Yang TIDAK dilakukan skill ini
 
