@@ -64,7 +64,7 @@ def main(argv=None):
               "max_tokens minimal 512 (diberi %d). Probe tanpa "
               "budget yang cukup rapuh: model reasoning bisa "
               "menghabiskan budget untuk reasoning lalu menjawab "
-              "kosong." % args.max_tokens)
+              "kosong." % args.max_tokens, file=sys.stderr)
         return 2
     if args.model == "auto":
         print("PERINGATAN: model 'auto' bisa jatuh ke model reasoning — "
