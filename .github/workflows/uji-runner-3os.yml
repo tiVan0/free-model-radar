@@ -1,0 +1,44 @@
+name: Uji runner 3 OS
+
+on:
+  workflow_dispatch:
+
+jobs:
+  uji:
+    name: Uji ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - name: Ambil repo
+        uses: actions/checkout@v4
+      - name: Cetak OS CPU RAM disk (Linux/macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          echo "OS: $(uname -a)"
+          echo "CPU count: $(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu)"
+          if [ "$(uname)" = "Darwin" ]; then
+            sysctl -n machdep.cpu.brand_string || true
+            echo "RAM bytes: $(sysctl -n hw.memsize)"
+          else
+            grep -m1 'model name' /proc/cpuinfo || true
+            grep -m1 MemTotal /proc/meminfo || true
+          fi
+          df -h .
+      - name: Cetak OS CPU RAM disk (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, OSArchitecture, TotalVisibleMemorySize | Format-List
+          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors | Format-List
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name, Used, Free | Format-Table -AutoSize
+      - name: Tes kecil repo
+        shell: bash
+        run: |
+          python3 --version || python --version
+          ls -la
+          echo "Uji runner selesai: ${{ matrix.os }}"
